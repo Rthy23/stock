@@ -15,3 +15,14 @@ reconstructed scores.
 **How to apply:** Start the new regime with genuinely observed scores and new
 cohorts; do not recompute past scores under a new formula. Statistical summaries
 must remain clear about which regime produced their inputs.
+
+Keep data receipt, source observation, and score persistence times distinct.
+Re-fetching unchanged source inputs or recalibrating against a larger cohort is
+not a new observation, even if it changes a displayed score.
+
+**Why:** Background retries and weekend refreshes can otherwise add duplicate
+validation samples without new market evidence.
+
+**How to apply:** Keep per-input evidence across partial failures. Never let a
+cached display row, a newer receipt time alone, or a missing field returning
+unchanged create a new prospective score.

@@ -36,11 +36,21 @@ def render_scientific_panels():
                f" · 最近背景抓取覆蓋率：{text(status.get('coverage'), '.1%', '未知')}")
     if status.get("last_error"):
         st.warning(status["last_error"])
+    recovery = status.get("recovery")
+    if recovery:
+        from datetime import datetime, timezone
+        gate = recovery.get("cooldown_until")
+        cooling = gate and datetime.fromisoformat(gate) > datetime.now(timezone.utc)
+        st.caption(f"背景回補：本輪已取得 {recovery['fresh']}/{recovery['total']} 支成分股，"
+                   f"待處理 {recovery['pending']} 支（含基準及額外收藏）。"
+                   + (f" Yahoo 限流，最早於 {gate} 恢復。" if cooling else ""))
     with st.expander("因子效能"):
         st.caption(f"新制歷史起點：{state['first'] or '尚未建立'}；"
                    f"已保存 {state['count']} 筆股票評分快照。只由啟用後累積，不回填歷史評分。")
         if latest:
-            st.caption(f"最近評分快照：{latest['time']}（計算／保存時間，非報價時間）")
+            scan_label = "最近掃描保存" if "new_scores" in latest else "最近評分快照"
+            new_scores = f"；新增 {latest['new_scores']} 筆股票評分快照" if "new_scores" in latest else ""
+            st.caption(f"{scan_label}：{latest['time']}（保存時間，非報價時間）{new_scores}")
             sentiment = latest.get("sentiment") or {}
             st.caption(f"背景 SPY 情緒：{text(sentiment.get('combined'), '.1f', '無數據')}；"
                        f"VIX 反向百分位：{text(sentiment.get('vix_greed'), '.1f', '無數據')} · "
@@ -49,7 +59,7 @@ def render_scientific_panels():
                        f"{'（快取；本次抓取失敗）' if sentiment.get('combined_stale') else ''}；"
                        f"VIX來源抓取時間：{sentiment.get('vix_fetched_at') or '未知'}"
                        f"{'（快取；本次抓取失敗）' if sentiment.get('vix_stale') else ''}；"
-                       f"本輪抓取失敗 {len(latest.get('failures',{}))} 支。")
+                       f"此掃描未取得新報價 {len(latest.get('failures',{}))} 支。")
         names = dict(zip(FACTORS, ("動量","估值","品質","增長","波動","持倉與分析師共識","均線結構")))
         rows = [dict(因子=names[r["factor"]], 週期=f"{r['weeks']} 週",
                      **{"Rank IC":r["ic"], "95%區間下限":r["ci_low"], "95%區間上限":r["ci_high"],
@@ -186,7 +196,8 @@ def apply_reference_calibration(ticker, model, sector=None):
         if not references:
             return model
         rows = [dict(ticker=r["ticker"], gics_sector=r.get("gics_sector"), factors=r["factors"])
-                for r in references if "factors" in r and r["ticker"] in latest["universe"]["symbols"]]
+                for r in references if "factors" in r and r["ticker"] in latest["universe"]["symbols"]
+                and r.get("data_status") != "last_success"]
         if any(r["ticker"] == ticker for r in rows):
             for row in rows:
                 if row["ticker"] == ticker:

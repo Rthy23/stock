@@ -74,6 +74,34 @@ class MarketUITests(unittest.TestCase):
             self.assertFalse(app.exception)
             self.assertTrue(any("沒有符合" in v.value for v in app.info))
 
+    def test_background_cached_row_is_visible_but_not_counted_or_filtered(self):
+        universe = {"symbols": ["TEST", "OLD"], "source": "Fixture", "received_at": "fixture"}
+        row = {"ticker": "TEST", "name": "Fresh", "market_cap": 1e10, "price": 100.,
+               "net_margin": .2, "revenue_growth": .2, "pe_ratio": 15., "quote": quote(),
+               "data_status": "fresh"}
+        stale_quote = quote("2026-11-20T18:00:00+00:00")
+        stale_quote["received_at"] = "2026-11-20T18:04:00+00:00"
+        stale = {**row, "ticker": "OLD", "quote": stale_quote, "data_status": "last_success"}
+        saved = dict(time="2026-11-24T15:00:00+00:00", records=[row, stale], universe=universe,
+                     failures={"OLD": "Yahoo 限流"}, recovery={})
+        script = ("from screener_ui import render_screener\n"
+                  "render_screener((1,10,15,30), lambda r: None, lambda w: None)")
+        state = {"latest": saved, "status": {"recovery": {"fresh": 1, "finished": False}}}
+        with patch("screener_ui.get_sp500", return_value=universe), \
+             patch("scientific_ui.research_state", return_value=state):
+            app = AppTest.from_string(script).run()
+            self.assertFalse(app.exception)
+            self.assertTrue(any("覆蓋率：50.00%" in v.value for v in app.info))
+            self.assertEqual(app.dataframe[0].value.iloc[0]["原報價來源時間"], stale_quote["regular"]["source_time"])
+            self.assertEqual(app.dataframe[0].value.iloc[0]["原報價取得時間"], stale_quote["received_at"])
+            self.assertEqual(app.dataframe[1].value["代碼"].tolist(), ["TEST"])
+            self.assertEqual(app.selectbox[-1].options, ["TEST"])
+            state["status"]["recovery"] = {"fresh": 0, "finished": True}
+            app.run()
+            self.assertFalse(app.exception)
+            self.assertTrue(any("只顯示上次成功快取" in v.value for v in app.warning))
+            self.assertTrue(any("覆蓋率：0.00%" in v.value for v in app.info))
+
 
 if __name__ == "__main__":
     unittest.main()

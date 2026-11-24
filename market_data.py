@@ -35,7 +35,27 @@ def source_time(value):
     try:
         return datetime.fromtimestamp(float(value), UTC).isoformat() if value else None
     except (ValueError, TypeError, OverflowError):
-        return None
+        # Some yfinance releases return formatted market times instead of epochs.
+        try:
+            stamp = pd.Timestamp(value)
+            return stamp.tz_convert("UTC").isoformat() if stamp.tzinfo else None
+        except (ValueError, TypeError, OverflowError):
+            return None
+
+
+def is_rate_limited(exc):
+    """Recognize Yahoo's typed exception, HTTP responses and wrapped 429s."""
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        text = str(exc).lower()
+        if (type(exc).__name__ == "YFRateLimitError"
+                or getattr(getattr(exc, "response", None), "status_code", None) == 429
+                or "too many requests" in text or "rate limit" in text
+                or "http 429" in text or "429 client error" in text):
+            return True
+        exc = exc.__cause__ or exc.__context__
+    return False
 
 
 def market_status(now=None):
@@ -92,44 +112,68 @@ class MarketProvider(Protocol):
     def history(self, ticker: str, period: str, interval: str) -> pd.DataFrame: ...
 
 
+def quote_from_info(ticker, info, fast=None):
+    fast = fast or {}
+    regular = number(info.get("regularMarketPrice"))
+    stamp = source_time(info.get("regularMarketTime"))
+    if regular is None:
+        regular = number(fast.get("lastPrice"))
+        stamp = None  # fast_info has no trustworthy last-trade timestamp.
+    if regular is None:
+        raise ValueError(f"{ticker}：Yahoo 沒有可用報價")
+    previous = number(info.get("regularMarketPreviousClose"))
+    if previous is None:
+        previous = number(fast.get("previousClose"))
+    return {
+        "ticker": ticker, "source": "Yahoo Finance / yfinance",
+        "regular": {"price": regular, "source_time": stamp},
+        "pre": {"price": number(info.get("preMarketPrice")),
+                "source_time": source_time(info.get("preMarketTime"))},
+        "post": {"price": number(info.get("postMarketPrice")),
+                 "source_time": source_time(info.get("postMarketTime"))},
+        "previous_close": previous,
+        "bid": number(info.get("bid")), "ask": number(info.get("ask")),
+        "change_pct": ((regular / previous - 1) * 100
+                       if previous is not None and previous > 0 else None),
+        "volume": number(info.get("regularMarketVolume", fast.get("lastVolume"))),
+    }
+
+
 class YahooProvider:
     def quote(self, ticker):
         stock = yf.Ticker(ticker)
-        info = {}
-        fast = {}
-        try:
-            fast = {"lastPrice": stock.fast_info.last_price,
-                    "previousClose": stock.fast_info.previous_close,
-                    "lastVolume": stock.fast_info.last_volume}
-        except Exception:
-            pass
+        info, fast, rate_error = {}, {}, None
         try:
             info = stock.get_info() or {}
-        except Exception:
-            pass
-        regular = number(info.get("regularMarketPrice"))
-        stamp = source_time(info.get("regularMarketTime"))
-        if regular is None:
-            regular = number(fast.get("lastPrice"))
-            stamp = None  # fast_info has no trustworthy last-trade timestamp.
-        if regular is None:
-            raise ValueError(f"{ticker}：Yahoo 沒有可用報價")
-        previous = number(info.get("regularMarketPreviousClose"))
-        if previous is None:
-            previous = number(fast.get("previousClose"))
-        return {
-            "ticker": ticker, "source": "Yahoo Finance / yfinance",
-            "regular": {"price": regular, "source_time": stamp},
-            "pre": {"price": number(info.get("preMarketPrice")),
-                    "source_time": source_time(info.get("preMarketTime"))},
-            "post": {"price": number(info.get("postMarketPrice")),
-                     "source_time": source_time(info.get("postMarketTime"))},
-            "previous_close": previous,
-            "bid": number(info.get("bid")), "ask": number(info.get("ask")),
-            "change_pct": ((regular / previous - 1) * 100
-                           if previous is not None and previous > 0 else None),
-            "volume": number(info.get("regularMarketVolume", fast.get("lastVolume"))),
-        }
+        except Exception as exc:
+            if is_rate_limited(exc):
+                rate_error = exc
+        if rate_error is not None:
+            raise rate_error
+        if any(number(info.get(key)) is None for key in
+               ("regularMarketPrice", "regularMarketPreviousClose", "regularMarketVolume")):
+            try:
+                for key, attr, output in (("regularMarketPrice", "last_price", "lastPrice"),
+                                          ("regularMarketPreviousClose", "previous_close", "previousClose"),
+                                          ("regularMarketVolume", "last_volume", "lastVolume")):
+                    if number(info.get(key)) is None:
+                        fast[output] = getattr(stock.fast_info, attr)
+            except Exception as exc:
+                if number(info.get("regularMarketPrice")) is None and fast.get("lastPrice") is None and is_rate_limited(exc):
+                    raise
+        return quote_from_info(ticker, info, fast)
+
+    def chart_quote(self, ticker):
+        # The scan already tried get_info. Don't repeat it to get a chart fallback.
+        fast = yf.Ticker(ticker).fast_info
+        values = {"lastPrice": fast.last_price}
+        for key, attr in (("previousClose", "previous_close"), ("lastVolume", "last_volume")):
+            try:
+                values[key] = getattr(fast, attr)
+            except Exception as exc:
+                if is_rate_limited(exc):
+                    raise
+        return quote_from_info(ticker, {}, values)
 
     def fundamentals(self, ticker):
         info = yf.Ticker(ticker).get_info() or {}
@@ -163,7 +207,7 @@ class YahooProvider:
             end = datetime.now(UTC).date()
             kwargs = {"start": (end - timedelta(days=1096)).isoformat(),
                       "end": (end + timedelta(days=1)).isoformat(), "interval": interval}
-        frame = yf.Ticker(ticker).history(**kwargs, auto_adjust=True, prepost=False)
+        frame = yf.Ticker(ticker).history(**kwargs, auto_adjust=True, prepost=False, raise_errors=True)
         if frame is None or frame.empty:
             raise ValueError(f"{ticker}：adjusted OHLCV 資料不足")
         frame.attrs["price_basis"] = "adjusted"
@@ -204,6 +248,10 @@ def _get(key, ttl, fetch, force=False):
 
 def get_quote(ticker, force=False):
     return _get(("quote", ticker), QUOTE_TTL, lambda: provider.quote(ticker), force)
+
+
+def get_chart_quote(ticker):
+    return _get(("quote", ticker), QUOTE_TTL, lambda: provider.chart_quote(ticker), force=True)
 
 
 def get_fundamentals(ticker, force=False):

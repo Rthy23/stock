@@ -75,28 +75,48 @@ def render_screener(params, navigate, save_watchlist):
         except Exception as exc:
             st.error(f"掃描失敗：{exc}")
     records = st.session_state.get("scan_records")
+    universe = st.session_state.get("scan_universe") or {}
+    failures = st.session_state.get("scan_failures") or {}
+    background_display = False
     if records is None:
         try:
             from scientific_ui import research_state
-            saved = research_state()["latest"]
+            state = research_state()
+            saved = state["latest"]
             if saved:
-                members = set(saved["universe"]["symbols"])
+                universe = saved["universe"]
+                members = set(universe["symbols"])
                 records = [r for r in saved["records"] if r["ticker"] in members]
-                st.session_state.update(scan_records=records, scan_universe=saved["universe"],
-                                        scan_failures={t:e for t,e in saved["failures"].items() if t in members})
+                failures = {t:e for t,e in saved["failures"].items() if t in members}
+                cycle = state.get("status", {}).get("recovery") or {}
+                background_display = "recovery" in saved
+                if background_display and cycle.get("finished") and cycle["fresh"] == 0:
+                    st.warning("最新背景回補沒有取得新報價；以下只顯示上次成功快取。")
+                    records = [{**r, "data_status": "last_success"} for r in records]
+                    failures = {ticker: "最新背景回補沒有新報價" for ticker in members}
                 st.caption(f"已載入持久化最近掃描：{saved['time']}；各欄保留原數據時間。")
         except Exception:
             pass
     if records is None:
         st.info("按「開始掃描」讀取成分股；免費 Yahoo 完整掃描可能需要數分鐘。")
         return []
-    universe = st.session_state.get("scan_universe") or {}
-    failures = st.session_state.get("scan_failures") or {}
+    cached = [r for r in records if r.get("data_status") == "last_success"]
+    records = [r for r in records if r.get("data_status") != "last_success"]
     total = len(universe.get("symbols") or []) or len(records) + len(failures)
     coverage = len(records) / total * 100 if total else 0.
     partial = {r["ticker"]: r["partial_errors"] for r in records if r.get("partial_errors")}
-    st.info(f"抓取覆蓋率：{coverage:.2f}% · 成功 {len(records)} 支／失敗 {len(failures)} 支，共 {total} 支；"
+    successful, missing = ("新抓取", "未取得") if background_display else ("成功", "失敗")
+    st.info(f"掃描抓取覆蓋率：{coverage:.2f}% · {successful} {len(records)} 支／{missing} {len(failures)} 支，共 {total} 支；"
             f"其中 {len(partial)} 支含缺失欄位。")
+    if cached:
+        with st.expander(f"上次成功快取：{len(cached)} 支（不納入本輪篩選或覆蓋率）"):
+            st.dataframe(pd.DataFrame([{
+                "代碼": r["ticker"], "公司": r.get("name"), "上次成功股價": r.get("price"),
+                "原報價來源時間": (r.get("quote") or {}).get("regular", {}).get("source_time") or "未知",
+                "原報價取得時間": (r.get("quote") or {}).get("received_at") or "未知",
+                "原技術資料最後K棒": r.get("history_time") or "資料不足",
+                "原基本面取得時間": r.get("received_at") or "未知",
+            } for r in cached]), hide_index=True, use_container_width=True)
     st.caption(f"股票池來源：{universe.get('source', '資料不足')} · "
                "成分表取得時間不等於指數調整生效時間。")
     if failures or partial:
@@ -138,7 +158,9 @@ def render_screener(params, navigate, save_watchlist):
                      "營收成長期間": row.get("growth_period") or "資料不足",
                      "EPS期間": row.get("eps_period") or "資料不足",
                      "基本面取得時間（非財報時間）": row.get("received_at") or "資料不足",
-                     "基本面快取": "快取／掃描快照" if row.get("received_at") else "資料不足"})
+                     "基本面快取": ("快取／掃描快照" if row.get("cache_hit", True) else "新抓取")
+                                  if row.get("received_at") else "資料不足",
+                     "資料狀態": "本輪新抓取" if row.get("data_status") == "fresh" else "掃描快照"})
         output.append(view)
     st.dataframe(pd.DataFrame(output), hide_index=True, use_container_width=True)
     from scientific_ui import render_score_details, render_trade_block

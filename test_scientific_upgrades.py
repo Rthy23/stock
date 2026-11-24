@@ -219,26 +219,25 @@ class AlertWorkerTests(unittest.TestCase):
         self.assertEqual(alerts,[])
 
     def test_worker_runs_without_browser_and_respects_advisory_lock(self):
+        from test_research_recovery import MemoryStore, Clock, source_part
         from research_worker import run_once
         store=MagicMock()
         lock=store.connect.return_value.__enter__.return_value
         lock.execute.return_value.fetchone.return_value=(False,)
         self.assertTrue(run_once(store)["skipped"])
         store.mark_worker.assert_not_called()
-        lock.execute.return_value.fetchone.return_value=(True,)
-        store.settings.return_value={}
+        store, clock = MemoryStore(), Clock()
         with patch("research_worker.get_sp500",return_value={"symbols":["A"]}), \
              patch("research_worker.market_sentiment",return_value={"combined":None}), \
-             patch("research_worker.scan",return_value=([{"ticker":"A"}],{})), \
-             patch("research_worker.score_records",return_value=([{"ticker":"A"}],[])), \
-             patch("research_worker.persist_scan",return_value="saved") as save:
-            self.assertEqual(run_once(store)["time"],"saved")
-            self.assertTrue(save.call_args.kwargs["background"])
+             patch("research_worker.fetch_scan_part",side_effect=source_part):
+            self.assertEqual(run_once(store, clock=clock, sleep=clock.sleep)["records"], 1)
+            self.assertTrue(store.published[-1]["background"])
 
     def test_worker_failure_does_not_mark_success(self):
         from research_worker import run_once
         store=MagicMock()
         store.connect.return_value.__enter__.return_value.execute.return_value.fetchone.return_value=(True,)
+        store.recovery_state.return_value=None
         with patch("research_worker.market_sentiment",return_value={}), \
              patch("research_worker.get_sp500",side_effect=RuntimeError("upstream")):
             with self.assertRaises(RuntimeError):
@@ -249,6 +248,7 @@ class AlertWorkerTests(unittest.TestCase):
         from research_worker import run_once
         store=MagicMock()
         store.connect.return_value.__enter__.return_value.execute.return_value.fetchone.return_value=(True,)
+        store.recovery_state.return_value=None
         store.status.return_value={"completed_at":datetime.now(UTC).isoformat()}
         self.assertTrue(run_once(store)["skipped"])
         store.mark_worker.assert_not_called()

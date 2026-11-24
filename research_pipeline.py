@@ -27,21 +27,38 @@ def closed_prices(ticker, hist, now=None):
     return result
 
 
-def score_records(records, universe, progress=None, references=None):
+def score_records(records, universe, progress=None, references=None, *, inputs=None, spy=None,
+                  price_tickers=None, store=None):
+    """With checkpointed inputs, scoring is network-free, including its benchmark."""
     enriched, prices = [], []
-    try:
-        spy = get_history("SPY")
-    except Exception:
-        spy = None
+    if inputs is None:
+        try:
+            spy = get_history("SPY")
+        except Exception:
+            spy = None
     for index, original in enumerate(records):
         row = dict(original)
         ticker = row["ticker"]
         row["gics_sector"] = universe.get("sectors", {}).get(ticker)
-        try:
-            hist = get_history(ticker)
-        except Exception:
-            hist = None
-        fd = get_factor_data(ticker)
+        if inputs is None:
+            try:
+                hist = get_history(ticker)
+            except Exception:
+                hist = None
+            try:
+                facts = get_fundamentals(ticker)
+            except Exception:
+                facts = {}
+            raw = facts.get("raw") or {}
+            fd = get_factor_data(ticker, facts) if facts else {}
+            earnings = dict(start=raw.get("earningsTimestampStart") or raw.get("earningsTimestamp"),
+                            confirmed=raw.get("isEarningsDateEstimate") is False)
+            spread = (raw.get("bid"), raw.get("ask"))
+        else:
+            hist, bundle = inputs[ticker]
+            facts, fd = bundle.get("fields", {}), bundle.get("factor_data", {})
+            earnings = bundle.get("earnings", {"start": None, "confirmed": False})
+            spread = bundle.get("spread", (None, None))
         if not row["gics_sector"]:
             sector = fd.get("sector")
             row["gics_sector"] = SECTOR_ALIASES.get(sector, sector if sector not in (None,"N/A","資料不足") else None)
@@ -49,18 +66,14 @@ def score_records(records, universe, progress=None, references=None):
         row["factors"] = calculate_seven_factors(row, hist, fd)
         row["factor_fetched_at"] = fd.get("received_at")
         row["rs1m"] = relative_returns(hist, spy)[1]
-        try:
-            facts = get_fundamentals(ticker)
-            raw = facts.get("raw") or {}
-        except Exception:
-            facts, raw = {}, {}
-        row["earnings"] = dict(start=raw.get("earningsTimestampStart") or raw.get("earningsTimestamp"),
-                               confirmed=raw.get("isEarningsDateEstimate") is False)
-        row["trade_reference"] = trade_reference(hist, raw.get("bid"), raw.get("ask"))
+        row["earnings"] = earnings
+        row["trade_reference"] = trade_reference(hist, *spread)
         row["trade_reference"]["spread_fetched_at"] = facts.get("received_at")
         if hist is not None:
-            observations = closed_prices(ticker, hist)
-            prices.extend(observations)
+            receipt = hist.attrs.get("received_at") if inputs is not None else None
+            observations = closed_prices(ticker, hist, now=receipt)
+            if price_tickers is None or ticker in price_tickers:
+                prices.extend(observations)
             # Complete-session average, excluding today's unfinished daily volume.
             dates = {stamp.astimezone(hist.index.tz).date() if hist.index.tz else stamp.date()
                      for _,stamp,_ in observations}
@@ -81,7 +94,7 @@ def score_records(records, universe, progress=None, references=None):
         if row["ticker"] not in members:
             calibrated.append(calibrate_reference(row, references or calibrated))
     try:
-        prior_scores, prior_prices = ResearchStore().history()
+        prior_scores, prior_prices = (store or ResearchStore()).history()
         now = datetime.now(timezone.utc).isoformat()
         attach_ic_weighting(calibrated, validation_report(prior_scores, prior_prices, now), now)
     except Exception:
@@ -91,9 +104,9 @@ def score_records(records, universe, progress=None, references=None):
     return calibrated, prices
 
 
-def market_sentiment(previous=None):
+def market_sentiment(previous=None, refresh=True):
     previous = previous or {}
-    result = get_combined_sentiment("SPY")
+    result = get_combined_sentiment("SPY") if refresh else {"combined": None}
     now = datetime.now(timezone.utc).isoformat()
     result["combined_stale"] = False
     source_times = [(result.get(key) or {}).get("received_at") for key in ("news_data","social_data")]
@@ -106,10 +119,11 @@ def market_sentiment(previous=None):
     result["vix_greed"] = None
     result["vix_stale"] = False
     try:
-        vix = get_vix_history()
-        if not vix.empty and pd.notna(vix["greed"].iloc[-1]):
-            result.update(vix_greed=float(vix["greed"].iloc[-1]), vix_time=str(vix.index[-1]),
-                          vix_fetched_at=vix.attrs.get("received_at"))
+        if refresh:
+            vix = get_vix_history()
+            if not vix.empty and pd.notna(vix["greed"].iloc[-1]):
+                result.update(vix_greed=float(vix["greed"].iloc[-1]), vix_time=str(vix.index[-1]),
+                              vix_fetched_at=vix.attrs.get("received_at"))
     except Exception:
         pass
     if result["vix_greed"] is None and previous.get("vix_greed") is not None:
@@ -119,16 +133,24 @@ def market_sentiment(previous=None):
     return result
 
 
-def persist_scan(records, prices, universe, failures, background=False, store=None, sentiment=None):
+def persist_scan(records, prices, universe, failures, background=False, store=None, sentiment=None,
+                 *, recovery=None, score_tickers=None, alert_tickers=None, prior_observations=None):
     if not records:
         raise ValueError("全池抓取失敗；不覆蓋最近成功的持久化結果")
     store = store or ResearchStore()
-    previous = store.latest()
+    previous = (store.latest(background=True) or store.latest()) if recovery is not None else store.latest()
     settings = store.settings()
     sentiment = sentiment if sentiment is not None else market_sentiment((previous or {}).get("sentiment"))
-    alerts = generate_alerts(previous, records, sentiment, settings)
+    alert_rows = records if alert_tickers is None else [r for r in records if r["ticker"] in alert_tickers]
+    if score_tickers is not None:
+        # Recalibration alone must not fire score-movement alerts.
+        alert_rows = [r if r["ticker"] in score_tickers else {**r, "factors": {}}
+                      for r in alert_rows]
+    alerts = generate_alerts(previous, alert_rows, sentiment, settings)
     # No prices before prospective history starts are needed or written.
     start = pd.Timestamp(store.earliest() or datetime.now(timezone.utc))
     prices = [(t,d,p) for t,d,p in prices if pd.Timestamp(d) >= start]
-    stamp = store.append(records, universe, failures, sentiment, prices, alerts, background)
+    extras = (dict(recovery=recovery, score_tickers=score_tickers, prior_observations=prior_observations)
+              if recovery is not None else {})
+    stamp = store.append(records, universe, failures, sentiment, prices, alerts, background, **extras)
     return stamp

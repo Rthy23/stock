@@ -470,14 +470,15 @@ def get_stock_info(ticker: str) -> dict | None:
         return None
 
 
-def get_factor_data(ticker: str) -> dict:
+def get_factor_data(ticker: str, facts=None) -> dict:
     """
     Fetch all additional financial metrics needed for 7-Factor analysis.
     Returns a flat dict of raw metric values; None for unavailable fields.
     Cached for 15 minutes; missing values remain None.
     """
     try:
-        facts = get_fundamentals(ticker)
+        if facts is None:
+            facts = get_fundamentals(ticker)
         info = facts["raw"]
         def _f(key, default=None):
             v = info.get(key, default)
