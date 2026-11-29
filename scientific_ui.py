@@ -63,7 +63,14 @@ def render_scientific_panels():
         names = dict(zip(FACTORS, ("動量","估值","品質","增長","波動","持倉與分析師共識","均線結構")))
         rows = [dict(因子=names[r["factor"]], 週期=f"{r['weeks']} 週",
                      **{"Rank IC":r["ic"], "95%區間下限":r["ci_low"], "95%區間上限":r["ci_high"],
-                        "多重檢定q":r["q"], "高減低五分位回報差（百分點）":r["spread"]},
+                        "多重檢定q":r["q"], "高減低五分位回報差（百分點）":r["spread"],
+                        "缺報剔除（無入場／無出場）":
+                            f"{r['coverage']['no_entry']+r['coverage']['no_exit']}/{r['coverage']['considered']}"
+                            f"（{r['coverage']['no_entry']}／{r['coverage']['no_exit']}）",
+                        "平均回報（毛／淨，%）":
+                            f"{text(r['mean_return'], '.2f', '無數據')}／"
+                            f"{text(r['mean_return_net'], '.2f', '無數據')}",
+                        "淨回報差（百分點）":r["spread_net"]},
                      股票樣本=r["samples"], 不重疊期數=r["cohorts"], 狀態=r["status"])
                 for r in state["report"]]
         st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
@@ -75,7 +82,12 @@ def render_scientific_panels():
         st.caption("每期至少30股、至少12個不重疊期；按期重抽4999次的95%區間，"
                    "七因子同週期使用BH多重檢定q≤0.05。未排除零：效能未證實。"
                    "IC加權只用1週正向顯著IC，至少3個有效因子，缺失再正規化；"
-                   "採截至計算當時已到期回報，不用未來結果。交易成本、下市缺報與存活偏差未完全建模。")
+                   "採截至計算當時已到期回報，不用未來結果。")
+        st.caption("交易成本假設：每股來回0.20%（每邊0.10%，涵蓋佣金、買賣價差及滑價），"
+                   "屬假設而非實測。每筆毛回報扣除0.20個百分點；相同固定成本不改變Rank IC，"
+                   "亦會在高減低回報差中互相抵銷，並非完整多空策略成本模型。"
+                   "各週期缺報剔除已計數並列於表內，未到期亦可能造成無出場價，不等於已確認下市。"
+                   "存活偏差仍存在：只有評分時屬於股票池的股票有評分，從未獲評分的下市股票不可見。")
     with st.expander("警報"):
         st.caption("每小時背景執行一次全池評分與SPY情緒更新，不需要開啟頁面。"
                    "前提是伺服器持續運行：Autoscale 可能休眠；需 Reserved VM 或獨立排程部署才可無人值守保證。"

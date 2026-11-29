@@ -6,11 +6,16 @@ from scientific_factors import FACTORS, finite
 
 MIN_STOCKS = 30
 MIN_COHORTS = 12
+# Assumed all-in US-equity round-trip cost, in percentage points of notional:
+# 0.10% per side for commission, bid-ask spread and slippage. Not a measured cost.
+ROUND_TRIP_COST_PCT = 0.20
 
 
-def forward_pairs(scores, prices, weeks, as_of=None):
-    """Enter first completed close AFTER score; exit first close >= entry+7*w days."""
+def _pairs_with_coverage(scores, prices, weeks, as_of=None):
+    """Share the original ordered filters between return pairs and drop counts."""
     now = pd.Timestamp(as_of or datetime.now(timezone.utc))
+    coverage = dict(considered=0, deduped=0, pairs=0, no_entry=0, no_exit=0,
+                    duplicate_entry=0, dropped_missing_pct=0.)
     prices_by_ticker = {}
     for price in prices:
         stamp = pd.Timestamp(price["time"])
@@ -23,34 +28,56 @@ def forward_pairs(scores, prices, weeks, as_of=None):
         if (pd.Timestamp(score["time"]) > now or score["factors"].get("composite") is None
                 or score["factors"].get("universe_member") is False):
             continue
+        coverage["considered"] += 1
         observed = (score["ticker"], pd.Timestamp(score["time"]).tz_convert("America/New_York").date())
         if observed in observed_days:
             continue
         observed_days.add(observed)
+        coverage["deduped"] += 1
         series = prices_by_ticker.get(score["ticker"], [])
         entry = next(((t,p) for t,p in series if t > pd.Timestamp(score["time"])), None)
         if entry is None:
+            coverage["no_entry"] += 1
             continue
         key = (score["ticker"], entry[0].date())
         if key in seen:
+            coverage["duplicate_entry"] += 1
             continue
         target = (entry[0].tz_convert("America/New_York") + pd.Timedelta(weeks=weeks)).date()
         last = target + pd.Timedelta(days=7)
         exit_ = next(((t,p) for t,p in series
                       if target <= t.tz_convert("America/New_York").date() <= last), None)
         if exit_ is None:
+            coverage["no_exit"] += 1
             continue
         seen.add(key)
+        gross = 100*(exit_[1]/entry[1]-1)
         result.append(dict(ticker=score["ticker"], cohort=entry[0].date().isoformat(),
-                           time=score["time"], return_pct=100*(exit_[1]/entry[1]-1),
+                           time=score["time"], return_pct=gross,
+                           return_net_pct=gross-ROUND_TRIP_COST_PCT,
                            factors=score["factors"]))
-    return result
+    coverage["pairs"] = len(result)
+    coverage["dropped_missing_pct"] = round(
+        100*(coverage["no_entry"]+coverage["no_exit"])/(coverage["considered"] or 1), 1)
+    return result, coverage
+
+
+def forward_pairs(scores, prices, weeks, as_of=None):
+    """Enter first completed close AFTER score; keep gross returns and add net returns."""
+    return _pairs_with_coverage(scores, prices, weeks, as_of)[0]
+
+
+def pair_coverage(scores, prices, weeks, as_of=None):
+    """Count missing-price drops separately from daily/entry deduplication."""
+    return _pairs_with_coverage(scores, prices, weeks, as_of)[1]
 
 
 def validation_report(scores, prices, as_of=None, min_stocks=MIN_STOCKS, min_cohorts=MIN_COHORTS):
     report = []
     for weeks in (1, 4, 12):
-        pairs = forward_pairs(scores, prices, weeks, as_of)
+        pairs, coverage = _pairs_with_coverage(scores, prices, weeks, as_of)
+        mean_return = float(np.mean([r["return_pct"] for r in pairs])) if pairs else None
+        mean_return_net = float(np.mean([r["return_net_pct"] for r in pairs])) if pairs else None
         all_days = sorted({r["cohort"] for r in pairs})
         # Non-overlapping cohorts, so intraday and overlapping daily scores cannot inflate N.
         days = []
@@ -59,7 +86,7 @@ def validation_report(scores, prices, as_of=None, min_stocks=MIN_STOCKS, min_coh
                 days.append(day)
         horizon = []
         for factor in FACTORS:
-            ics, spreads, sizes = [], [], []
+            ics, spreads, sizes, net_ics, net_spreads = [], [], [], [], []
             for day in days:
                 rows = [r for r in pairs if r["cohort"] == day and
                         finite(r["factors"].get(factor, {}).get("score")) is not None]
@@ -67,6 +94,7 @@ def validation_report(scores, prices, as_of=None, min_stocks=MIN_STOCKS, min_coh
                     continue
                 values = pd.Series([r["factors"][factor]["score"] for r in rows])
                 returns = pd.Series([r["return_pct"] for r in rows])
+                net_returns = pd.Series([r["return_net_pct"] for r in rows])
                 if values.nunique() < 2 or returns.nunique() < 2:
                     continue
                 ic = values.rank(method="average").corr(returns.rank(method="average"))
@@ -75,10 +103,16 @@ def validation_report(scores, prices, as_of=None, min_stocks=MIN_STOCKS, min_coh
                     continue
                 ics.append(float(ic))
                 spreads.append(float(returns[values >= upper].mean()-returns[values <= lower].mean()))
+                net_ics.append(float(values.rank(method="average").corr(net_returns.rank(method="average"))))
+                net_spreads.append(float(net_returns[values >= upper].mean()-net_returns[values <= lower].mean()))
                 sizes.append(len(rows))
             entry = dict(factor=factor, weeks=weeks, cohorts=len(ics), samples=sum(sizes),
                          ic=float(np.mean(ics)) if ics else None,
                          spread=float(np.mean(spreads)) if spreads else None,
+                         coverage=coverage.copy(), cost_pct=ROUND_TRIP_COST_PCT,
+                         ic_net=float(np.mean(net_ics)) if ics else None,
+                         spread_net=float(np.mean(net_spreads)) if spreads else None,
+                         mean_return=mean_return, mean_return_net=mean_return_net,
                          ci_low=None, ci_high=None, p=None, q=None,
                          status="尚未驗證（樣本不足）", eligible=False)
             if len(ics) >= min_cohorts:

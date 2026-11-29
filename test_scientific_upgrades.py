@@ -8,7 +8,7 @@ import pandas as pd
 
 from scientific_factors import FACTORS, benefit, calibrate, calibrate_reference, recombine
 from trade_reference import wilder_atr, trade_reference, position_size
-from factor_validation import forward_pairs, validation_report, ic_composite, attach_ic_weighting
+from factor_validation import forward_pairs, pair_coverage, validation_report, ic_composite, attach_ic_weighting
 from research_alerts import generate_alerts
 from research_pipeline import closed_prices
 
@@ -132,6 +132,93 @@ class TradeTests(unittest.TestCase):
 
 
 class ValidationTests(unittest.TestCase):
+    def test_cost_and_exact_coverage_preserve_gross_returns_and_filter_order(self):
+        scores = [
+            dict(ticker="A", time="2026-01-01T10:00:00Z", factors=model(1)),
+            dict(ticker="A", time="2026-01-01T11:00:00Z", factors=model(2)),
+            dict(ticker="A", time="2026-01-02T10:00:00Z", factors=model(3)),
+            dict(ticker="B", time="2026-01-01T10:00:00Z", factors=model(1)),
+            dict(ticker="C", time="2026-01-01T10:00:00Z", factors=model(1)),
+            dict(ticker="FUTURE", time="2027-01-01T10:00:00Z", factors=model(1)),
+            dict(ticker="MISSING", time="2026-01-01T10:00:00Z", factors={"composite":None}),
+            dict(ticker="OUT", time="2026-01-01T10:00:00Z",
+                 factors={**model(1), "universe_member":False}),
+        ]
+        prices = [
+            dict(ticker="A", time="2026-01-05T21:00:00Z", close=100.),
+            dict(ticker="A", time="2026-01-12T21:00:00Z", close=110.),
+            dict(ticker="B", time="2025-12-31T21:00:00Z", close=100.),
+            dict(ticker="C", time="2026-01-05T21:00:00Z", close=100.),
+        ]
+        as_of = "2026-02-01T00:00:00Z"
+        pairs = forward_pairs(scores, prices, 1, as_of)
+        self.assertEqual(len(pairs), 1)
+        self.assertAlmostEqual(pairs[0]["return_pct"], 10.)
+        self.assertEqual(set(pairs[0]), {"ticker", "cohort", "time", "return_pct",
+                                       "return_net_pct", "factors"})
+        for pair in pairs:
+            self.assertAlmostEqual(pair["return_net_pct"], pair["return_pct"]-.20)
+        coverage = pair_coverage(scores, prices, 1, as_of)
+        self.assertEqual(coverage, dict(considered=5, deduped=4, pairs=1,
+                                       no_entry=1, no_exit=1, duplicate_entry=1,
+                                       dropped_missing_pct=40.))
+        self.assertEqual(coverage["deduped"], sum(coverage[k] for k in
+                         ("pairs", "no_entry", "duplicate_entry", "no_exit")))
+        self.assertEqual(pair_coverage([], [], 1, as_of),
+                         dict(considered=0, deduped=0, pairs=0, no_entry=0,
+                              no_exit=0, duplicate_entry=0, dropped_missing_pct=0.))
+
+    def test_report_includes_coverage_net_means_and_unchanged_rank_ic(self):
+        scores, prices = validation_fixture()
+        report = validation_report(scores, prices, "2026-12-31T00:00:00Z")
+        for entry in report:
+            self.assertIsInstance(entry["coverage"], dict)
+            self.assertIn("spread_net", entry)
+            self.assertEqual(entry["cost_pct"], .20)
+            if entry["weeks"] == 1:
+                self.assertEqual(entry["coverage"]["pairs"], 480)
+                self.assertEqual(entry["coverage"]["pairs"], entry["coverage"]["considered"])
+                self.assertEqual(entry["coverage"]["no_entry"], 0)
+                self.assertEqual(entry["coverage"]["no_exit"], 0)
+                self.assertAlmostEqual(entry["mean_return_net"], entry["mean_return"]-.20)
+                self.assertAlmostEqual(entry["ic_net"], entry["ic"])
+                self.assertAlmostEqual(entry["spread_net"], entry["spread"])
+
+    def test_missing_exit_coverage_is_visible_and_empty_returns_stay_missing(self):
+        scores, prices = validation_fixture()
+        report = validation_report(scores, prices, "2026-12-31T00:00:00Z")
+        for entry in report:
+            if entry["weeks"] not in (4, 12):
+                continue
+            coverage = entry["coverage"]
+            self.assertLess(coverage["pairs"], coverage["considered"])
+            self.assertEqual(coverage["no_exit"], 480)
+            self.assertEqual(coverage["dropped_missing_pct"], 100.)
+            for key in ("mean_return", "mean_return_net", "ic_net", "spread_net"):
+                self.assertIsNone(entry[key])
+
+    def test_validation_panel_displays_coverage_costs_and_survivorship_disclosure(self):
+        from streamlit.testing.v1 import AppTest
+        scores, prices = validation_fixture()
+        state = dict(latest=None, status={}, count=480, first="2026-01-05",
+                     report=validation_report(scores, prices, "2026-12-31T00:00:00Z"),
+                     alerts=[], settings={})
+        app = AppTest.from_string(
+            "from scientific_ui import render_scientific_panels\n"
+            "render_scientific_panels()")
+        with patch("scientific_ui.research_state", return_value=state):
+            app.run()
+        self.assertFalse(app.exception)
+        table = app.dataframe[0].value
+        self.assertEqual(table.iloc[0]["缺報剔除（無入場／無出場）"], "0/480（0／0）")
+        self.assertEqual(table.iloc[7]["缺報剔除（無入場／無出場）"], "480/480（0／480）")
+        self.assertEqual(table.iloc[0]["平均回報（毛／淨，%）"], "1.95／1.75")
+        self.assertAlmostEqual(table.iloc[0]["淨回報差（百分點）"], 3.2)
+        captions = " ".join(c.value for c in app.caption)
+        for disclosure in ("每股來回0.20%", "每邊0.10%", "屬假設而非實測",
+                           "存活偏差仍存在", "從未獲評分的下市股票不可見"):
+            self.assertIn(disclosure, captions)
+
     def test_forward_entry_strictly_after_score_calendar_horizons_and_no_future(self):
         f=model(1)
         scores=[dict(ticker="A",time="2026-01-05T22:00:00Z",factors=f)]
